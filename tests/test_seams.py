@@ -256,6 +256,18 @@ class Offline(unittest.TestCase):
         with self.offline("0"), self.assertRaisesRegex(AssertionError, "yf.Ticker called"):
             market_data.fetch("KO")
 
+    def test_the_morning_post_ignores_a_price_cached_before_the_bell(self):
+        import market_open_monitor
+
+        record(self.cache, mtime=time.time())
+        self.ticker.side_effect = None
+        self.ticker.return_value = mock.Mock(info=dict(QUOTE, currentPrice=99.0),
+                                             dividends=None)
+        with mock.patch.dict(os.environ, clean_env(), clear=True):
+            results, failures = market_open_monitor.screen(["KO"])
+        self.assertEqual(failures, [])
+        self.assertEqual(results[0].price, 99.0)
+
     def test_unset_serves_fresh_cache_without_yahoo_as_before(self):
         record(self.cache, mtime=time.time())
         with mock.patch.dict(os.environ, clean_env(), clear=True):

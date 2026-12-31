@@ -374,7 +374,8 @@ Three tiers, matching how fast each kind of data actually moves: quotes 1h, anal
 estimates 20h (so a daily run always refreshes them), annual statements 7 days, all in
 `cache/`. Statements that come back incomplete are not cached. One TTL for all three would
 either serve stale prices or refetch five years of financials to learn a stock moved
-twelve cents. `--no-cache` bypasses all three.
+twelve cents. `--no-cache` bypasses all three. The market-open post always fetches fresh
+quotes, so a manual run before the bell cannot leave it with pre-open prices.
 
 ## Running against fakes
 
