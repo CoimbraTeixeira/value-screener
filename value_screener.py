@@ -260,7 +260,7 @@ def format_trend(ticker: str) -> str:
         fair = f"{row['fair_value']:>10,.2f}" if row["fair_value"] else f"{'--':>10}"
         margin = f"{row['margin']:>7.0%}" if row["margin"] is not None else f"{'--':>7}"
         lines.append(f"  {row['run_at'][:19]:<20} {row['price']:>10,.2f} {fair} {margin}"
-                     f"  {row['verdict']}")
+                     f"  {row['verdict']}" + (f"  UNRELIABLE: {row['note']}" if row["note"] else ""))
     return "\n".join(lines)
 
 

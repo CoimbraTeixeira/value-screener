@@ -209,6 +209,18 @@ class AnalystTargets(unittest.TestCase):
         self.assertTrue(any("analyst target" in n for n in result.notes))
 
 
+class RevisionCount(unittest.TestCase):
+    def test_one_or_two_revisions_are_not_a_trend(self):
+        self.assertFalse(estimates_falling(Forward(revisions_up=0, revisions_down=2)))
+
+    def test_three_are(self):
+        self.assertTrue(estimates_falling(Forward(revisions_up=0, revisions_down=3)))
+
+    def test_consensus_drift_still_counts_without_them(self):
+        self.assertTrue(estimates_falling(
+            Forward(revisions_up=0, revisions_down=1, eps_drift_90d=-0.22)))
+
+
 class CacheCompatibility(unittest.TestCase):
     def test_unknown_cached_keys_are_ignored(self):
         """The forward cache outlives a run by a day, so a payload written by a newer

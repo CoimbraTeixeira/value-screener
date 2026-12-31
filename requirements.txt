@@ -1,3 +1,5 @@
-yfinance>=1.9
+# Exact: a yfinance release can drop a field without raising, so CI and cron must run the
+# same one. After changing it, reinstall for the Python that cron uses.
+yfinance==1.9.0
 pandas>=2.0
 requests>=2.31

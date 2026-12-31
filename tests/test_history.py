@@ -38,6 +38,26 @@ def change(**overrides) -> Change:
     return Change(**base)
 
 
+class UnreliableRuns(unittest.TestCase):
+    def test_a_noted_run_is_shown_but_never_compared_against(self):
+        connection = store()
+        for day in ("01", "02"):
+            record(connection, [assess(healthy())], run_at=f"2026-01-{day}T00:00:00+00:00")
+        connection.execute("UPDATE snapshots SET note = 'bad feed' WHERE run_at LIKE '2026-01-02%'")
+        prior = previous_run(connection, "TEST", "2026-01-03T00:00:00+00:00")
+        self.assertEqual(prior["run_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual([r["note"] for r in trend(connection, "TEST")], [None, "bad feed"])
+
+    def test_a_database_from_before_notes_is_upgraded_in_place(self):
+        path = Path(tempfile.mkdtemp()) / "history.db"
+        old = connect(path)
+        record(old, [assess(healthy())], run_at="2026-01-01T00:00:00+00:00")
+        old.execute("ALTER TABLE snapshots DROP COLUMN note")
+        old.commit()
+        old.close()
+        self.assertEqual(len(trend(connect(path), "TEST")), 1)
+
+
 class Recording(unittest.TestCase):
     def test_a_run_round_trips(self):
         connection = store()

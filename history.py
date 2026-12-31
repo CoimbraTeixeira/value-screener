@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     anchors    TEXT,
     flags      TEXT,
     gates      TEXT,
+    note       TEXT,
     PRIMARY KEY (ticker, run_at)
 );
 CREATE INDEX IF NOT EXISTS snapshots_by_ticker ON snapshots (ticker, run_at DESC);
@@ -48,6 +49,9 @@ def connect(path: Path = HISTORY_PATH) -> sqlite3.Connection:
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA)
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(snapshots)")}
+    if "note" not in columns:
+        connection.execute("ALTER TABLE snapshots ADD COLUMN note TEXT")
     return connection
 
 
@@ -125,9 +129,13 @@ class Change:
 
 def previous_run(connection: sqlite3.Connection, ticker: str,
                  before: str) -> sqlite3.Row | None:
-    """The most recent stored snapshot for a ticker strictly before a timestamp."""
+    """The most recent usable snapshot for a ticker strictly before a timestamp.
+
+    A snapshot with a note was found to be wrong after the fact. Comparing against it
+    would report the correction as if the market had moved.
+    """
     return connection.execute(
-        "SELECT * FROM snapshots WHERE ticker = ? AND run_at < ? "
+        "SELECT * FROM snapshots WHERE ticker = ? AND run_at < ? AND note IS NULL "
         "ORDER BY run_at DESC LIMIT 1", (ticker, before)).fetchone()
 
 

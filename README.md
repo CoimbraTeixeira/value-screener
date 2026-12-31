@@ -67,7 +67,7 @@ is noise with a decimal point.
 **5. Falling estimates veto a BUY.** Cheap *and* being revised down is the shape of a
 value trap: the price fell because the earnings are about to, and every backward-looking
 anchor is still pricing earnings that are disappearing. Triggered by the balance of
-analyst revisions over 30 days or consensus drift over 90.
+analyst revisions over 30 days (at least three) or consensus drift over 90.
 
 | Verdict | Meaning |
 |---|---|
@@ -203,7 +203,12 @@ sensitive to, so it is a flag rather than a buried constant.
 - **Yahoo data is free and imperfect.** `info["freeCashflow"]` disagreed with Microsoft's
   own filed cash flow statement by 4x, which is why the annual statement is preferred and
   the summary field is only a fallback.
-- Everything assumes the listing currency; no FX normalisation across a mixed watchlist.
+- **Companies that report in another currency** (ASML in New York: priced in USD, reports
+  in EUR) have their figures converted to the price's currency; historical multiples use
+  each year end's own rate. `graham` abstains for them, because Yahoo's book value is
+  wrong there. Listings quoted in pence or similar (`GBp`, `ZAc`, `ILA`) get `NO DATA`:
+  Yahoo mixes units within one quote. Holdings in different currencies are still summed
+  without conversion.
 
 
 ## Tracking changes over time
@@ -233,7 +238,9 @@ not reported as news. Comparison is per ticker against *its own* last reading, n
 against one global previous run — watchlists get edited, and a symbol screened a month
 ago should still be comparable rather than silently dropped.
 
-Stored in `history.db` (SQLite, gitignored — it records what you screen).
+Stored in `history.db` (SQLite, gitignored — it records what you screen). If a run turns out
+to be wrong, set `note` on its `snapshots` rows: `--trend` then shows them as `UNRELIABLE`
+with that reason, and later runs are not compared against them.
 
 **Why SQLite and not the vector store?** Every question here is exact: one ticker on
 one date, margins above a threshold, the row before this one. Those are key lookups,
