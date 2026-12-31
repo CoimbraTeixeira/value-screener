@@ -72,6 +72,8 @@ MIN_SHARE_GROWTH = -0.05
 # BUY rather than adjusting a number.
 FALLING_ESTIMATES_RATIO = -0.30
 FALLING_ESTIMATES_DRIFT = -0.02
+# Fewer revisions than this in 30 days is one or two people's opinion, not a trend.
+MIN_REVISIONS = 3
 
 # Analyst coverage below this makes the forward estimates one or two people's opinion.
 MIN_ANALYST_COVERAGE = 3
@@ -153,7 +155,6 @@ class Forward:
     """
 
     eps_next_year: float | None = None
-    eps_year_after: float | None = None
     revenue_growth_next_year: float | None = None
     long_term_growth: float | None = None
     analyst_count: int | None = None
@@ -590,7 +591,7 @@ def estimates_falling(forward: Forward | None) -> bool:
     if forward is None:
         return False
     up, down = forward.revisions_up, forward.revisions_down
-    if up is not None and down is not None and (up + down) > 0:
+    if up is not None and down is not None and (up + down) >= MIN_REVISIONS:
         if (up - down) / (up + down) <= FALLING_ESTIMATES_RATIO:
             return True
     drift = forward.eps_drift_90d

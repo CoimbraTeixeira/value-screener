@@ -126,6 +126,51 @@ class Statements(unittest.TestCase):
         self.assertTrue((self.cache / "KO.statements.json").exists())
 
 
+class Currencies(unittest.TestCase):
+    """ASML's New York line: dollar price, euro statements and estimates."""
+
+    QUOTE = {"currentPrice": 1000.0, "currency": "USD", "financialCurrency": "EUR",
+             "reporting_rate": 1.1, "trailingEps": 40.0, "bookValue": 1.16,
+             "totalCash": 100.0, "totalDebt": 50.0, "dividendRate": 9.0}
+    STATEMENTS = {"fcf_history": [10.0, 20.0], "historical_pe": [30.0, 40.0]}
+
+    def build(self, eps_currency="EUR", **quote):
+        return market_data._fundamentals("ASML", dict(self.QUOTE, **quote), self.STATEMENTS,
+                                         {"eps_next_year": 50.0, "eps_currency": eps_currency})
+
+    def test_reported_figures_are_converted_and_price_figures_are_not(self):
+        f = self.build()
+        self.assertAlmostEqual(f.free_cash_flow, 22.0)
+        self.assertAlmostEqual(f.total_cash, 110.0)
+        self.assertAlmostEqual(f.total_debt, 55.0)
+        self.assertAlmostEqual(f.forward.eps_next_year, 55.0)
+        self.assertEqual((f.eps_trailing, f.dividend_rate), (40.0, 9.0))
+        self.assertIsNone(f.book_value_per_share)
+
+    def test_an_estimate_already_in_the_price_currency_is_left_alone(self):
+        """SAP reports in euros but its New York estimates are in dollars."""
+        self.assertEqual(self.build(eps_currency="USD").forward.eps_next_year, 50.0)
+
+    def test_an_unknown_rate_drops_figures_instead_of_mixing_currencies(self):
+        f = self.build(reporting_rate=None)
+        self.assertEqual((f.free_cash_flow, f.fcf_history, f.total_debt), (None, [], None))
+        self.assertIsNone(f.forward.eps_next_year)
+
+    def test_a_pence_listing_has_nothing_to_value(self):
+        for reporting in ("GBP", "USD", "GBp"):
+            f = self.build(eps_currency=reporting, currency="GBp",
+                           financialCurrency=reporting, reporting_rate=None)
+            self.assertEqual((f.eps_trailing, f.book_value_per_share, f.free_cash_flow,
+                              f.dividend_rate, f.forward.eps_next_year), (None,) * 5)
+
+    def test_historical_multiples_use_each_years_own_rate(self):
+        company = FakeTicker()
+        rates = pd.Series([2.0, 1.0, 0.5], index=pd.to_datetime(
+            ["2023-12-29", "2024-12-31", "2025-12-31"]).tz_localize("Europe/London"))
+        multiples = market_data._historical_pe(company, company.income_stmt, rates)
+        self.assertEqual(multiples, [40.0, 24.0, 15.0])
+
+
 class Insiders(unittest.TestCase):
     def net(self, *rows):
         frame = pd.DataFrame(rows, columns=["Shares", "Text", "Ownership", "Start Date"])

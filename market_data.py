@@ -45,6 +45,10 @@ MAX_PLAUSIBLE_SHARE_CHANGE = 0.35
 # How far back insider trades count towards the net-buying figure.
 INSIDER_WINDOW_DAYS = 183
 
+# Listings quoted in a hundredth of a currency. Yahoo mixes units within one quote for
+# these (Shell: price in pence, EPS in dollars), so per-share figures cannot be trusted.
+MINOR_UNIT_CURRENCIES = frozenset({"GBp", "GBX", "ZAc", "ILA"})
+
 # Dividend payments kept per ticker: three years of quarterlies, enough to read the
 # cadence even across a skipped or rescheduled payment.
 DIVIDEND_HISTORY_POINTS = 12
@@ -173,7 +177,30 @@ def _series(frame, row: str) -> list[float]:
     return [v for v in reversed(values) if v is not None]
 
 
-def _historical_pe(ticker: yf.Ticker, income_statement) -> list[float]:
+def _fx_history(base: str, target: str, period: str):
+    """Daily closes of one `base` in `target`; empty when Yahoo has no such pair."""
+    try:
+        return yf.Ticker(f"{base}{target}=X").history(period=period)["Close"].dropna()
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def _reporting_rate(quote: dict) -> float | None:
+    """What one unit of the statements' currency is worth in the price's currency.
+
+    ASML trades in dollars in New York and reports in euros. None means the figures
+    cannot be put in one currency, and the models must abstain rather than mix them.
+    """
+    currency, reporting = quote.get("currency"), quote.get("financialCurrency")
+    if currency in MINOR_UNIT_CURRENCIES:
+        return None
+    if not reporting or reporting == currency:
+        return 1.0
+    closes = _fx_history(reporting, currency, "5d")
+    return None if closes.empty else float(closes.iloc[-1])
+
+
+def _historical_pe(ticker: yf.Ticker, income_statement, fx=None) -> list[float]:
     """The multiple this stock actually traded at, at each fiscal year end.
 
     Computed from the close nearest each fiscal period end divided by that year's diluted
@@ -182,6 +209,9 @@ def _historical_pe(ticker: yf.Ticker, income_statement) -> list[float]:
 
     Closes are split-adjusted but not dividend-adjusted. Subtracting later dividends from
     an old price gives a multiple nobody paid, and understates high yielders the most.
+
+    `fx` converts EPS into the price's currency at each year end's own rate; None means
+    both already share a currency.
     """
     if income_statement is None or getattr(income_statement, "empty", True):
         return []
@@ -210,11 +240,16 @@ def _historical_pe(ticker: yf.Ticker, income_statement) -> list[float]:
             continue
         if nearest == -1:
             continue
+        if fx is not None:
+            known = fx[fx.index.date <= period_end.date()]
+            if known.empty:
+                continue
+            eps *= float(known.iloc[-1])
         multiples.append(float(closes.iloc[nearest]) / eps)
     return multiples
 
 
-def _statements_payload(handle, quote_type: str | None) -> tuple[dict, bool]:
+def _statements_payload(handle, quote: dict) -> tuple[dict, bool]:
     """Annual statement series, and whether they are complete enough to cache.
 
     Yahoo and yfinance drop rows without raising: in December 2026 `Diluted EPS` vanished
@@ -226,7 +261,11 @@ def _statements_payload(handle, quote_type: str | None) -> tuple[dict, bool]:
     except Exception:
         cashflow = income = None
     eps_history = _series(income, "Diluted EPS")
-    historical_pe = _historical_pe(handle, income)
+    currency, reporting = quote.get("currency"), quote.get("financialCurrency")
+    fx = (_fx_history(reporting, currency, "6y")
+          if reporting and reporting != currency else None)
+    historical_pe = _historical_pe(handle, income, fx)
+    quote_type = quote.get("quoteType")
     payload = {
         "fcf_history": _series(cashflow, "Free Cash Flow"),
         "eps_history": eps_history,
@@ -311,7 +350,9 @@ def _forward_payload(ticker: yf.Ticker, info: dict) -> dict:
     try:
         estimates = ticker.earnings_estimate
         payload["eps_next_year"] = _cell(estimates, "+1y", "avg")
-        payload["eps_year_after"] = _cell(estimates, "+2y", "avg")
+        # Estimates carry their own currency: euros for ASML, dollars for SAP.
+        if "currency" in estimates.columns and "+1y" in estimates.index:
+            payload["eps_currency"] = estimates.loc["+1y", "currency"]
         count = _cell(estimates, "+1y", "numberOfAnalysts")
         payload["analyst_count"] = int(count) if count else None
     except Exception:
@@ -404,18 +445,20 @@ def fetch(ticker: str, *, quote_ttl: float = QUOTE_TTL_SECONDS,
         info = handle.info or {}
         quote = {k: info.get(k) for k in (
             "currentPrice", "regularMarketPrice", "previousClose", "shortName", "longName",
-            "currency", "quoteType", "sector", "longBusinessSummary", "trailingEps", "bookValue",
+            "currency", "financialCurrency", "quoteType", "sector", "longBusinessSummary",
+            "trailingEps", "bookValue",
             "freeCashflow", "sharesOutstanding", "totalCash", "totalDebt", "beta",
             "dividendRate", "payoutRatio", "returnOnEquity", "debtToEquity",
             "earningsGrowth", "targetMeanPrice", "targetHighPrice", "targetLowPrice")}
         quote["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         quote["dividends"] = _dividend_payments(handle)
+        quote["reporting_rate"] = _reporting_rate(quote)
         _write_cache(quote_file, quote)
 
     statements = _read_cache(statement_file, statement_ttl)
     if statements is None:
         handle = handle or yf.Ticker(symbol)
-        statements, complete = _statements_payload(handle, quote.get("quoteType"))
+        statements, complete = _statements_payload(handle, quote)
         if complete:
             _write_cache(statement_file, statements)
 
@@ -447,6 +490,20 @@ def _fundamentals(symbol: str, quote: dict, statements: dict,
     fcf_history = [v for v in statements.get("fcf_history", []) if v is not None]
     free_cash_flow = fcf_history[-1] if fcf_history else _number(quote.get("freeCashflow"))
 
+    # Everything below is put in the price's currency. Recordings made before the rate
+    # was stored have no key and are taken as already matching.
+    currency = quote.get("currency") or "USD"
+    reporting = quote.get("financialCurrency") or currency
+    rate = _number(quote.get("reporting_rate", 1.0))
+
+    def converted(value: float | None) -> float | None:
+        return value * rate if value is not None and rate is not None else None
+
+    minor_unit = currency in MINOR_UNIT_CURRENCIES
+    # Yahoo's book value is garbage when the currencies differ: 1.16 for ASML against
+    # about 51 euros on its balance sheet.
+    book_value = _number(quote.get("bookValue")) if reporting == currency else None
+
     # Yahoo's own `dividendRate` still wins if it ever returns; otherwise the rate is
     # read off the payment history as of the fetch date, so a replayed recording values
     # the same as on the day it was made.
@@ -454,20 +511,22 @@ def _fundamentals(symbol: str, quote: dict, statements: dict,
     as_of = date.fromisoformat(fetched_on) if fetched_on else date.today()
     dividend_rate = (_number(quote.get("dividendRate"))
                      or annual_dividend(quote.get("dividends") or [], as_of))
+    if minor_unit:
+        dividend_rate = None
     return Fundamentals(
         ticker=symbol,
         price=price,
-        currency=quote.get("currency") or "USD",
+        currency=currency,
         quote_type=quote.get("quoteType") or "EQUITY",
         name=quote.get("shortName") or quote.get("longName") or symbol,
         sector=quote.get("sector") or "",
         business_summary=quote.get("longBusinessSummary") or "",
-        eps_trailing=_number(quote.get("trailingEps")),
-        book_value_per_share=_number(quote.get("bookValue")),
-        free_cash_flow=free_cash_flow,
+        eps_trailing=None if minor_unit else _number(quote.get("trailingEps")),
+        book_value_per_share=None if minor_unit else book_value,
+        free_cash_flow=converted(free_cash_flow),
         shares_outstanding=_number(quote.get("sharesOutstanding")),
-        total_cash=_number(quote.get("totalCash")),
-        total_debt=_number(quote.get("totalDebt")),
+        total_cash=converted(_number(quote.get("totalCash"))),
+        total_debt=converted(_number(quote.get("totalDebt"))),
         beta=_number(quote.get("beta")),
         dividend_rate=dividend_rate,
         # Derived from the rate rather than read from `dividendYield`, whose units have
@@ -479,24 +538,32 @@ def _fundamentals(symbol: str, quote: dict, statements: dict,
         debt_to_equity=_number(quote.get("debtToEquity")),
         earnings_growth=_number(quote.get("earningsGrowth")),
         analyst_target=_number(quote.get("targetMeanPrice")),
-        fcf_history=fcf_history,
+        fcf_history=[] if rate is None else [v * rate for v in fcf_history],
         eps_history=[v for v in statements.get("eps_history", []) if v is not None],
         historical_pe=[v for v in statements.get("historical_pe", []) if v is not None],
         fetched_at=quote.get("fetched_at", ""),
-        forward=_build_forward(forward_payload, as_of),
+        forward=_build_forward(forward_payload, as_of,
+                               {reporting: rate, currency: None if minor_unit else 1.0}),
     )
 
 
-def _build_forward(payload: dict | None, as_of: date) -> Forward | None:
+def _build_forward(payload: dict | None, as_of: date,
+                   rates: dict[str, float | None] | None = None) -> Forward | None:
     """Turn a cached forward payload into a Forward, ignoring keys it does not define.
 
     Tolerant of unknown keys so a cache written by a newer version does not crash an
     older one -- the cache outlives a single run by a day.
+
+    `rates` maps a currency to its value in the price's currency. An estimate in a
+    currency with no known rate is dropped.
     """
     if not payload:
         return None
     known = {f.name for f in dataclasses.fields(Forward)}
     forward = Forward(**{k: v for k, v in payload.items() if k in known})
+    if rates and forward.eps_next_year is not None and payload.get("eps_currency"):
+        rate = rates.get(payload["eps_currency"])
+        forward.eps_next_year = None if rate is None else forward.eps_next_year * rate
     if payload.get("earnings_date"):
         forward.days_to_earnings = (date.fromisoformat(payload["earnings_date"]) - as_of).days
     return forward
