@@ -188,5 +188,29 @@ class MessageShape(unittest.TestCase):
         self.assertNotIn("No call", message)
 
 
+class DeadAnchors(unittest.TestCase):
+    def results(self, count, dead=()):
+        anchors = [valuation.Anchor(n, None if n in dead else 10.0, "")
+                   for n in ("dcf", "hist_pe", "graham")]
+        return [valuation.Assessment(f"T{i}", f"T{i}", 9.0, "USD", valuation.FAIR, 10.0, 0.1,
+                                     anchors, [], []) for i in range(count)]
+
+    def message(self, results):
+        import market_open_monitor as monitor
+
+        return monitor.build_message(results, [], "2026-12-31", [])
+
+    def test_an_anchor_missing_everywhere_is_announced(self):
+        self.assertIn("no data for hist_pe on any stock",
+                      self.message(self.results(10, dead=("hist_pe",))))
+
+    def test_one_company_with_the_anchor_is_enough_to_stay_quiet(self):
+        results = self.results(9, dead=("hist_pe",)) + self.results(1)
+        self.assertNotIn("WARNING", self.message(results))
+
+    def test_a_short_list_does_not_warn(self):
+        self.assertNotIn("WARNING", self.message(self.results(9, dead=("hist_pe",))))
+
+
 if __name__ == "__main__":
     unittest.main()

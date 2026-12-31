@@ -16,6 +16,7 @@ the proxy settings so a stray Yahoo request would fail fast rather than succeed.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -96,14 +97,14 @@ def resolved_paths(env: dict) -> dict:
 class FakeWebhook:
     """A loopback Discord stand-in: records each JSON body, answers 204."""
 
-    def __init__(self):
+    def __init__(self, status=204):
         posts = self.posts = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
                 posts.append((self.path, json.loads(self.rfile.read(length))))
-                self.send_response(204)
+                self.send_response(status)
                 self.end_headers()
 
             def log_message(self, *args):
@@ -290,6 +291,78 @@ class EndToEnd(unittest.TestCase):
         state = json.loads((sandbox / "state" / "market_open_posted.json").read_text())
         self.assertEqual(state["last_session"], "2026-09-21")
         self.assertTrue((sandbox / "history.db").exists())
+
+
+class MonitorDelivery(unittest.TestCase):
+    """What the monitor records when a run is a rehearsal, or something fails."""
+
+    def setUp(self):
+        self.sandbox = Path(tempfile.mkdtemp())
+        (self.sandbox / "watchlist.json").write_text(json.dumps(["KO"]))
+        self.config = self.sandbox / "config.json"
+
+    def run_script(self, script, *args, hook=None):
+        if hook:
+            self.config.write_text(json.dumps({"webhook_url": hook.url}))
+        env = clean_env(VALUE_SCREENER_DATA_DIR=str(self.sandbox), VALUE_SCREENER_OFFLINE="1",
+                        MONITOR_CONFIG=str(self.config))
+        return subprocess.run([sys.executable, script, *args], cwd=REPO, env=env,
+                              capture_output=True, text=True)
+
+    def monitor(self, minute, *args, hook=None):
+        return self.run_script("market_open_monitor.py", "--now",
+                               f"2026-09-21T13:{minute}:00+00:00", *args, hook=hook)
+
+    def recorded(self):
+        with sqlite3.connect(self.sandbox / "history.db") as db:
+            return db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+
+    def test_a_dry_run_records_nothing(self):
+        record(self.sandbox / "cache")
+        run = self.monitor(35, "--dry-run")
+        self.assertIn("KO", run.stdout)
+        self.assertEqual(self.recorded(), 0)
+
+    def test_a_failed_post_keeps_the_verdict_change_for_the_retry(self):
+        record(self.sandbox / "cache")
+        import history
+        db = history.connect(self.sandbox / "history.db")
+        db.execute("INSERT INTO snapshots (ticker, run_at, price, verdict) "
+                   "VALUES ('KO', '2026-09-18T13:30:00+00:00', 80, 'AVOID')")
+        db.commit()
+        db.close()
+        with FakeWebhook(status=500) as hook:
+            self.assertNotEqual(self.monitor(30, hook=hook).returncode, 0)
+        with FakeWebhook() as hook:
+            self.assertEqual(self.monitor(45, hook=hook).returncode, 0)
+        self.assertIn("Changed since last run", hook.posts[0][1]["content"])
+        self.assertEqual(self.recorded(), 2)
+
+    def test_total_failure_alerts_once_logs_why_and_still_retries(self):
+        with FakeWebhook() as hook:
+            first, second = self.monitor(30, hook=hook), self.monitor(45, hook=hook)
+            self.assertEqual((first.returncode, second.returncode), (1, 1))
+            self.assertIn("no recorded data", first.stdout)
+            self.assertEqual(len(hook.posts), 1)
+            self.assertIn("screen failed", hook.posts[0][1]["content"])
+            record(self.sandbox / "cache")
+            self.assertEqual(self.monitor(50, hook=hook).returncode, 0)
+        self.assertEqual(len(hook.posts), 2)
+
+    def test_an_unsendable_alert_does_not_log_the_webhook(self):
+        with FakeWebhook(status=500) as hook:
+            run = self.monitor(30, hook=hook)
+        self.assertEqual(run.returncode, 1)
+        self.assertNotIn("/api/webhooks/", run.stdout + run.stderr)
+
+    def test_record_works_with_json_and_explain(self):
+        record(self.sandbox / "cache")
+        run = self.run_script("value_screener.py", "--json", "--record")
+        self.assertEqual(json.loads(run.stdout)[0]["ticker"], "KO")
+        self.assertEqual(self.recorded(), 1)
+        time.sleep(1.1)     # run timestamps have one-second resolution
+        self.run_script("value_screener.py", "--explain", "--record")
+        self.assertEqual(self.recorded(), 2)
 
 
 if __name__ == "__main__":

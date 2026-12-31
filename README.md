@@ -97,7 +97,8 @@ lag, so admitting them would launder consensus into an estimate whose entire pur
 to disagree with consensus. They are printed beside the result as a contrast and never
 enter it.
 
-Insider *selling* is only flagged above 0.5% of shares outstanding. Option exercises and
+Insider figures count open-market purchases and sales over six months; grants, gifts and
+option exercises are ignored. *Selling* is only flagged above 0.5% of shares outstanding. Option exercises and
 scheduled 10b5-1 plans make routine selling near-universal — flagged naively it fires on
 almost every stock and tells you nothing.
 
@@ -218,6 +219,9 @@ margin alone.
 ./value_screener.py --trend EQT   # one ticker's timeline
 ```
 
+`--record`, `--changes` and `--index` also work with `--explain` and `--json`; with
+`--json` their report goes to stderr.
+
 ```
 SINCE LAST RUN
   EQT        FAIR -> WATCH   wider on a -11% price fall
@@ -281,7 +285,7 @@ imported lazily; the valuation models never touch them.
 York market opens — only on days it actually opens.
 
 ```sh
-./market_open_monitor.py --dry-run                        # print, don't post
+./market_open_monitor.py --dry-run                        # print; no post, no history
 ./market_open_monitor.py --force                          # post now, ignoring guards
 ./market_open_monitor.py --now 2026-09-21T13:30:00+00:00 --dry-run   # simulate a bell
 ```
@@ -341,6 +345,11 @@ A failed gate outranks a low price: the gates fire on unprofitable and cash-burn
 businesses, and cheapness is not a reason to own one. Mild overvaluation stays `HOLD`
 because the estimate's own error bar is wider than a ten-percent gap.
 
+If a model abstains on every company (ten or more screened), the post opens with a
+warning: that means a field vanished from Yahoo's feed, not that no stock fits the model.
+If no ticker can be fetched at all, one failure alert is posted for the session and the
+reasons go to the log; later ticks in the window still retry.
+
 Crossings lead because a verdict list is identical most mornings and gets skimmed into
 invisibility; a change is the reason to open the notification.
 
@@ -355,7 +364,8 @@ New York's schedule, not Copenhagen's.
 ## Caching
 
 Three tiers, matching how fast each kind of data actually moves: quotes 1h, analyst
-estimates 24h, annual statements 7 days, all in `cache/`. One TTL for all three would
+estimates 20h (so a daily run always refreshes them), annual statements 7 days, all in
+`cache/`. Statements that come back incomplete are not cached. One TTL for all three would
 either serve stale prices or refetch five years of financials to learn a stock moved
 twelve cents. `--no-cache` bypasses all three.
 

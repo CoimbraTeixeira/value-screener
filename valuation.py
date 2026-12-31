@@ -552,6 +552,25 @@ def dispersion(anchors: list[Anchor]) -> float | None:
     return max(values) / min(values)
 
 
+# Fewer companies than this and an anchor abstaining on all of them is unremarkable: a
+# handful of growth stocks can easily contain no dividend payer.
+MIN_COMPANIES_FOR_DEAD_ANCHOR = 10
+
+
+def dead_anchors(assessments: list["Assessment"]) -> list[str]:
+    """Anchors that abstained on every company screened.
+
+    One abstention is a fact about a company; abstaining everywhere is almost always a
+    field missing from the feed. It has to be said out loud because it is invisible in
+    the verdicts: the surviving anchors agree more easily, so a WATCH can become a BUY.
+    """
+    companies = [a for a in assessments if a.verdict != NO_DATA]
+    if len(companies) < MIN_COMPANIES_FOR_DEAD_ANCHOR:
+        return []
+    alive = {anchor.name for a in companies for anchor in a.usable_anchors}
+    return [anchor.name for anchor in companies[0].anchors if anchor.name not in alive]
+
+
 def disagreement_note(anchors: list[Anchor]) -> str | None:
     """The warning for anchors spread too wide to trust, or None when they agree."""
     spread = dispersion(anchors)

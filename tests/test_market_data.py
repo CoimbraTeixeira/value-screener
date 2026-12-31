@@ -7,10 +7,15 @@ October 2026 and every dividend anchor went blank while the morning post kept go
 out, so the annual rate is now derived from the payments themselves.
 """
 
+import os
 import sys
+import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
+
+import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -67,6 +72,94 @@ class Normalisation(unittest.TestCase):
                                                "fetched_at": "2024-09-01T13:30:00Z"},
                                       {}, None)
         self.assertAlmostEqual(f.dividend_rate, 0.5)
+
+
+class FakeTicker:
+    """The slice of yf.Ticker the statement path reads, in yfinance's own frame shapes."""
+
+    YEARS = pd.to_datetime(["2025-12-31", "2024-12-31", "2023-12-31"])
+
+    def __init__(self, eps=(3.0, 2.5, 2.0)):
+        self.info = {"currentPrice": 70.0, "quoteType": "EQUITY"}
+        self.dividends = pd.Series(dtype=float)
+        self.cashflow = pd.DataFrame([[5e9, 4e9, 3e9]], index=["Free Cash Flow"],
+                                     columns=self.YEARS)
+        rows = {"Net Income": [9e9, 8e9, 7e9]}
+        if eps:
+            rows["Diluted EPS"] = list(eps)
+        self.income_stmt = pd.DataFrame.from_dict(rows, orient="index", columns=self.YEARS)
+
+    def history(self, period, auto_adjust):
+        index = pd.date_range("2023-01-01", "2026-01-31", tz="America/New_York")
+        # Dividend adjustment lowers old closes; a real multiple uses what was paid.
+        return pd.DataFrame({"Close": 50.0 if auto_adjust else 60.0}, index=index)
+
+
+class Statements(unittest.TestCase):
+    def setUp(self):
+        self.cache = Path(tempfile.mkdtemp())
+        for patcher in (mock.patch.object(market_data, "CACHE_DIR", self.cache),
+                        mock.patch.dict(os.environ, {"VALUE_SCREENER_OFFLINE": ""})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fetch(self, handle):
+        with mock.patch.object(market_data.yf, "Ticker", return_value=handle):
+            return market_data.fetch("KO", with_forward=False)
+
+    def test_multiples_use_the_price_actually_paid(self):
+        self.assertEqual(self.fetch(FakeTicker()).historical_pe, [20.0, 24.0, 30.0])
+
+    def test_missing_eps_is_not_cached_and_recovers_on_the_next_run(self):
+        self.assertEqual(self.fetch(FakeTicker(eps=None)).historical_pe, [])
+        self.assertEqual(len(self.fetch(FakeTicker()).historical_pe), 3)
+
+    def test_a_company_that_never_earned_is_complete(self):
+        self.fetch(FakeTicker(eps=(-1.0, -2.0, -3.0)))
+        self.assertTrue((self.cache / "KO.statements.json").exists())
+
+    def test_a_fund_without_statements_is_complete(self):
+        fund = FakeTicker()
+        fund.info["quoteType"] = "ETF"
+        fund.cashflow = fund.income_stmt = pd.DataFrame()
+        self.fetch(fund)
+        self.assertTrue((self.cache / "KO.statements.json").exists())
+
+
+class Insiders(unittest.TestCase):
+    def net(self, *rows):
+        frame = pd.DataFrame(rows, columns=["Shares", "Text", "Ownership", "Start Date"])
+        frame["Start Date"] = pd.to_datetime(frame["Start Date"])
+        return market_data._insider_net_shares(frame, date(2026, 12, 31))
+
+    def test_direct_purchases_are_buying(self):
+        """RSG: 7m shares bought directly were reported as heavy insider selling."""
+        self.assertEqual(self.net(
+            (1000, "Purchase at price 210.00 per share.", "D", "2026-11-02"),
+            (300, "Sale at price 215.00 per share.", "I", "2026-10-02")), 700)
+
+    def test_grants_gifts_and_exercises_are_ignored(self):
+        self.assertIsNone(self.net(
+            (500, "Stock Award(Grant) at price 0.00 per share.", "D", "2026-12-01"),
+            (900, "Stock Gift at price 0.00 per share.", "I", "2026-12-01"),
+            (700, "Conversion of Exercise of derivative security at price 9 per share.",
+             "D", "2026-12-01"),
+            (100, None, "D", "2026-12-01")))
+
+    def test_trades_older_than_six_months_are_ignored(self):
+        self.assertIsNone(self.net((100, "Sale at price 5.00 per share.", "D", "2026-06-01")))
+
+
+class EarningsCountdown(unittest.TestCase):
+    def test_a_cached_date_counts_down_from_the_quote_not_the_cache(self):
+        for day, expected in (("2026-10-16", 4), ("2026-10-17", 3)):
+            quote = {"currentPrice": 92.0, "fetched_at": f"{day}T13:30:00Z"}
+            f = market_data._fundamentals("KO", quote, {}, {"earnings_date": "2026-10-20"})
+            self.assertEqual(f.forward.days_to_earnings, expected)
+
+    def test_a_daily_run_finds_yesterdays_estimates_expired(self):
+        """Yesterday's run may have reached this ticker seconds later than today's."""
+        self.assertLess(market_data.FORWARD_TTL_SECONDS, 86400 - 3600)
 
 
 if __name__ == "__main__":
