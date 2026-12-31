@@ -14,6 +14,7 @@ against 17bn for 2020 purely because of the 4:1 split.
 
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -212,12 +213,13 @@ class CacheCompatibility(unittest.TestCase):
     def test_unknown_cached_keys_are_ignored(self):
         """The forward cache outlives a run by a day, so a payload written by a newer
         version must not crash an older one."""
-        built = _build_forward({"eps_next_year": 5.0, "some_future_field": 123})
+        built = _build_forward({"eps_next_year": 5.0, "some_future_field": 123},
+                               date(2026, 9, 19))
         self.assertEqual(built.eps_next_year, 5.0)
 
     def test_empty_payload_yields_no_forward(self):
-        self.assertIsNone(_build_forward(None))
-        self.assertIsNone(_build_forward({}))
+        self.assertIsNone(_build_forward(None, date(2026, 9, 19)))
+        self.assertIsNone(_build_forward({}, date(2026, 9, 19)))
 
 
 if __name__ == "__main__":

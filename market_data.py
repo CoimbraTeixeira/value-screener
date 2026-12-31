@@ -15,9 +15,11 @@ import dataclasses
 import json
 import os
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 
+import pandas as pd
 import yfinance as yf
 
 from paths import DATA_DIR
@@ -26,7 +28,9 @@ from valuation import Forward, Fundamentals
 CACHE_DIR = DATA_DIR / "cache"
 
 QUOTE_TTL_SECONDS = 3600            # 1 hour
-FORWARD_TTL_SECONDS = 86400         # 1 day
+# Under a day on purpose: a daily job reaches each ticker a few seconds earlier or later
+# than yesterday, so a 24h TTL is often not quite expired and serves two-day-old data.
+FORWARD_TTL_SECONDS = 20 * 3600     # 20 hours
 STATEMENT_TTL_SECONDS = 7 * 86400   # 7 days
 
 # Yahoo returns fiscal period ends; a market close on the exact date may not exist
@@ -37,6 +41,17 @@ FISCAL_PRICE_TOLERANCE_DAYS = 7
 # issuance policy: Apple's 2019 count reads 4.4bn against 17bn in 2020 purely because of
 # the 4:1 split, and treating that as 280% dilution would gut every DCF that spans it.
 MAX_PLAUSIBLE_SHARE_CHANGE = 0.35
+
+# How far back insider trades count towards the net-buying figure.
+INSIDER_WINDOW_DAYS = 183
+
+# Dividend payments kept per ticker: three years of quarterlies, enough to read the
+# cadence even across a skipped or rescheduled payment.
+DIVIDEND_HISTORY_POINTS = 12
+# Payment cadences a listed company actually uses: annual, semiannual, quarterly, monthly.
+PAYMENTS_PER_YEAR = (1, 2, 4, 12)
+# A dividend whose next payment is this many cadences overdue has been suspended.
+SUSPENDED_AFTER_GAPS = 1.5
 
 
 def offline() -> bool:
@@ -104,6 +119,48 @@ def _number(value) -> float | None:
     return None if result != result else result
 
 
+def annual_dividend(payments: list, as_of: date) -> float | None:
+    """The current annual dividend per share, read off the actual payment history.
+
+    Replaces Yahoo's `dividendRate`, which vanished from the feed in October 2026. Its
+    `trailingAnnualDividendRate` is not a substitute: it read 1.30 for JNJ against a real
+    5.36, and 0.28 for NVDA after the payout went to 0.25 a quarter.
+
+    Quarterly and monthly payers are annualised from the latest payment, so a raise or a
+    cut counts the day it is paid -- matching what `dividendRate` reported. Semiannual
+    and annual payers are summed over the last year instead, because European interim
+    and final dividends differ: Novo Nordisk pays 3.75 then 7.95, and doubling the latest
+    payment would understate it by a third. None when there are too few payments to read
+    a cadence, or the next one is overdue (Intel suspended in 2024).
+    """
+    dated = [(date.fromisoformat(day), amount) for day, amount in payments if amount > 0]
+    if len(dated) < 2:
+        return None
+    recent = dated[-5:]
+    gap = median((later[0] - earlier[0]).days for earlier, later in zip(recent, recent[1:]))
+    if gap <= 0:
+        return None
+    per_year = min(PAYMENTS_PER_YEAR, key=lambda n: abs((365.25 / n) / gap - 1))
+    if (as_of - dated[-1][0]).days > SUSPENDED_AFTER_GAPS * 365.25 / per_year:
+        return None
+    if per_year >= 4:
+        return dated[-1][1] * per_year
+    return sum(amount for _, amount in dated[-per_year:])
+
+
+def _dividend_payments(handle) -> list[list]:
+    """Recent dividend payments as [ISO ex-date, amount], oldest first."""
+    try:
+        series = handle.dividends
+    except Exception:
+        return []
+    if series is None or series.empty:
+        return []
+    return [[day.date().isoformat(), float(amount)]
+            for day, amount in series.tail(DIVIDEND_HISTORY_POINTS).items()
+            if _number(amount)]
+
+
 def _series(frame, row: str) -> list[float]:
     """One statement row as an oldest-first list, dropping years with no data.
 
@@ -122,13 +179,16 @@ def _historical_pe(ticker: yf.Ticker, income_statement) -> list[float]:
     Computed from the close nearest each fiscal period end divided by that year's diluted
     EPS, rather than from any provider-supplied historical ratio: the ratio fields report
     a single point in time and there is no field for 'what it was five years ago'.
+
+    Closes are split-adjusted but not dividend-adjusted. Subtracting later dividends from
+    an old price gives a multiple nobody paid, and understates high yielders the most.
     """
     if income_statement is None or getattr(income_statement, "empty", True):
         return []
     if "Diluted EPS" not in income_statement.index:
         return []
     try:
-        prices = ticker.history(period="6y", auto_adjust=True)
+        prices = ticker.history(period="6y", auto_adjust=False)
     except Exception:
         return []
     if prices.empty:
@@ -152,6 +212,49 @@ def _historical_pe(ticker: yf.Ticker, income_statement) -> list[float]:
             continue
         multiples.append(float(closes.iloc[nearest]) / eps)
     return multiples
+
+
+def _statements_payload(handle, quote_type: str | None) -> tuple[dict, bool]:
+    """Annual statement series, and whether they are complete enough to cache.
+
+    Yahoo and yfinance drop rows without raising: in December 2026 `Diluted EPS` vanished
+    and both P/E anchors went blank. Caching a gap like that keeps it for a week after the
+    feed recovers. Funds have no statements at all, so for them empty is the real answer.
+    """
+    try:
+        cashflow, income = handle.cashflow, handle.income_stmt
+    except Exception:
+        cashflow = income = None
+    eps_history = _series(income, "Diluted EPS")
+    historical_pe = _historical_pe(handle, income)
+    payload = {
+        "fcf_history": _series(cashflow, "Free Cash Flow"),
+        "eps_history": eps_history,
+        "historical_pe": historical_pe,
+    }
+    if quote_type and quote_type != "EQUITY":
+        return payload, True
+    has_cashflow = cashflow is not None and not cashflow.empty
+    # A company that never earned a profit legitimately has no multiples.
+    has_multiples = bool(historical_pe) or all(eps <= 0 for eps in eps_history)
+    return payload, has_cashflow and bool(eps_history) and has_multiples
+
+
+def _insider_net_shares(transactions, as_of: date) -> float | None:
+    """Net shares insiders bought on the open market over the last six months.
+
+    Read off the transaction text. The `Ownership` column is D for direct and I for
+    indirect holdings, not disposals, and Yahoo's own purchase summary counts stock
+    grants. Grants, gifts and option exercises are not decisions to buy or sell.
+    """
+    if transactions is None or transactions.empty:
+        return None
+    cutoff = pd.Timestamp(as_of - timedelta(days=INSIDER_WINDOW_DAYS))
+    recent = transactions[transactions["Start Date"] >= cutoff]
+    text = recent["Text"].fillna("")
+    bought = recent.loc[text.str.startswith("Purchase"), "Shares"].sum()
+    sold = recent.loc[text.str.startswith("Sale"), "Shares"].sum()
+    return float(bought - sold) or None
 
 
 def _cell(frame, row: str, column: str) -> float | None:
@@ -252,22 +355,14 @@ def _forward_payload(ticker: yf.Ticker, info: dict) -> dict:
         calendar = ticker.calendar or {}
         dates = calendar.get("Earnings Date") or []
         if dates:
-            payload["days_to_earnings"] = (dates[0] - date.today()).days
+            # The date, not a countdown: a cached countdown is wrong by the next day.
+            payload["earnings_date"] = dates[0].isoformat()
     except Exception:
         pass
 
     try:
-        insider = ticker.insider_transactions
-        if insider is not None and not insider.empty and "Shares" in insider.columns:
-            recent = insider.head(40)
-            # 'D' is a disposal in Yahoo's Ownership column; anything else is an
-            # acquisition. Net shares, so routine option-exercise sales do not read as
-            # a signal on their own.
-            net = 0.0
-            for _, row in recent.iterrows():
-                shares = _number(row.get("Shares")) or 0.0
-                net += -shares if str(row.get("Ownership", "")).upper() == "D" else shares
-            payload["insider_net_shares_6m"] = net or None
+        payload["insider_net_shares_6m"] = _insider_net_shares(
+            ticker.insider_transactions, date.today())
     except Exception:
         pass
 
@@ -314,21 +409,15 @@ def fetch(ticker: str, *, quote_ttl: float = QUOTE_TTL_SECONDS,
             "dividendRate", "payoutRatio", "returnOnEquity", "debtToEquity",
             "earningsGrowth", "targetMeanPrice", "targetHighPrice", "targetLowPrice")}
         quote["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        quote["dividends"] = _dividend_payments(handle)
         _write_cache(quote_file, quote)
 
     statements = _read_cache(statement_file, statement_ttl)
     if statements is None:
         handle = handle or yf.Ticker(symbol)
-        try:
-            cashflow, income = handle.cashflow, handle.income_stmt
-        except Exception:
-            cashflow = income = None
-        statements = {
-            "fcf_history": _series(cashflow, "Free Cash Flow"),
-            "eps_history": _series(income, "Diluted EPS"),
-            "historical_pe": _historical_pe(handle, income),
-        }
-        _write_cache(statement_file, statements)
+        statements, complete = _statements_payload(handle, quote.get("quoteType"))
+        if complete:
+            _write_cache(statement_file, statements)
 
     forward_payload = None
     if with_forward:
@@ -358,7 +447,13 @@ def _fundamentals(symbol: str, quote: dict, statements: dict,
     fcf_history = [v for v in statements.get("fcf_history", []) if v is not None]
     free_cash_flow = fcf_history[-1] if fcf_history else _number(quote.get("freeCashflow"))
 
-    dividend_rate = _number(quote.get("dividendRate"))
+    # Yahoo's own `dividendRate` still wins if it ever returns; otherwise the rate is
+    # read off the payment history as of the fetch date, so a replayed recording values
+    # the same as on the day it was made.
+    fetched_on = quote.get("fetched_at", "")[:10]
+    as_of = date.fromisoformat(fetched_on) if fetched_on else date.today()
+    dividend_rate = (_number(quote.get("dividendRate"))
+                     or annual_dividend(quote.get("dividends") or [], as_of))
     return Fundamentals(
         ticker=symbol,
         price=price,
@@ -388,11 +483,11 @@ def _fundamentals(symbol: str, quote: dict, statements: dict,
         eps_history=[v for v in statements.get("eps_history", []) if v is not None],
         historical_pe=[v for v in statements.get("historical_pe", []) if v is not None],
         fetched_at=quote.get("fetched_at", ""),
-        forward=_build_forward(forward_payload),
+        forward=_build_forward(forward_payload, as_of),
     )
 
 
-def _build_forward(payload: dict | None) -> Forward | None:
+def _build_forward(payload: dict | None, as_of: date) -> Forward | None:
     """Turn a cached forward payload into a Forward, ignoring keys it does not define.
 
     Tolerant of unknown keys so a cache written by a newer version does not crash an
@@ -401,4 +496,7 @@ def _build_forward(payload: dict | None) -> Forward | None:
     if not payload:
         return None
     known = {f.name for f in dataclasses.fields(Forward)}
-    return Forward(**{k: v for k, v in payload.items() if k in known})
+    forward = Forward(**{k: v for k, v in payload.items() if k in known})
+    if payload.get("earnings_date"):
+        forward.days_to_earnings = (date.fromisoformat(payload["earnings_date"]) - as_of).days
+    return forward

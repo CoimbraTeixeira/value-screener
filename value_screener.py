@@ -493,10 +493,13 @@ def main() -> None:
             print(format_row(r))
         if any(h.is_position for h in holdings):
             print(format_positions(screened, holdings))
-        if args.changes or args.record:
-            print(format_changes(screened, record_run=args.record))
-        if args.index:
-            print(index_results(screened))
+
+    # Under --json these go to stderr, so stdout stays parseable.
+    report_stream = sys.stderr if args.as_json else sys.stdout
+    if args.changes or args.record:
+        print(format_changes(screened, record_run=args.record), file=report_stream)
+    if args.index:
+        print(index_results(screened), file=report_stream)
 
     for failure in failures:
         print(f" ! {failure}", file=sys.stderr)

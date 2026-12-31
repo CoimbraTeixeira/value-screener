@@ -23,6 +23,8 @@ import os
 import sys
 from datetime import datetime, timezone
 
+import requests
+
 import history
 import market_clock
 import valuation
@@ -100,6 +102,11 @@ def build_message(results: list, changes: list, session: str,
 
     lines = [f"**Market open** - {session} - {len(results)} screened"]
 
+    dead = valuation.dead_anchors(results)
+    if dead:
+        lines.append(f"**WARNING: no data for {', '.join(dead)} on any stock.** The feed "
+                     f"has probably changed; treat today's calls as unreliable.")
+
     if crossings:
         lines.append("")
         lines.append("__Changed since last run__")
@@ -154,6 +161,31 @@ def build_message(results: list, changes: list, session: str,
     return "\n".join(lines)
 
 
+def report_total_failure(failures: list[str], state: dict, session: str,
+                         dry_run: bool) -> None:
+    """Log why nothing could be screened, and say so on Discord once per session.
+
+    Later ticks in the window still retry, so the alert must not mark the session posted.
+    """
+    for failure in failures:
+        log(f"  fetch failed: {failure}")
+    message = (f"**Market open** - {session} - screen failed: none of {len(failures)} "
+               f"tickers could be fetched. First error: {failures[0][:300]}")
+    if dry_run:
+        print(message)
+        return
+    if state.get("alerted_session") == session:
+        return
+    try:
+        notify(message)
+    except requests.RequestException as exc:
+        # Usually the same outage that stopped the fetches. Only the type is logged: the
+        # exception text contains the webhook URL, which is a credential.
+        log(f"Could not send the failure alert: {type(exc).__name__}")
+        return
+    save_state({**state, "alerted_session": session})
+
+
 def parse_when(text: str) -> datetime:
     """An ISO timestamp for --now, rejected unless it carries a zone.
 
@@ -197,22 +229,25 @@ def run(args) -> int:
     results, failures = screen(tickers)
     if not results:
         log("No results; not posting.")
+        report_total_failure(failures, state, session, args.dry_run)
         return 1
 
     connection = history.connect()
     stamp = now.isoformat(timespec="seconds")
     changes = history.changes(connection, results, before=stamp)
-    history.record(connection, results, run_at=stamp)
-    connection.close()
-
     message = build_message(results, changes, session, failures)
 
     if args.dry_run:
+        connection.close()
         print(message)
         return 0
 
+    # Recorded only once delivered. Recording first would make the retry after a failed
+    # post compare against itself and drop the day's verdict changes.
     notify(message)
     save_state({"last_session": session, "posted_at": stamp})
+    history.record(connection, results, run_at=stamp)
+    connection.close()
     log(f"Posted {len(results)} results for {session}.")
     for failure in failures:
         log(f"  fetch failed: {failure}")
@@ -225,7 +260,7 @@ def main() -> None:
     parser.add_argument("--force", action="store_true",
                         help="Ignore the market-hours and once-a-day guards")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Print the message instead of posting it")
+                        help="Print the message instead of posting it; records nothing")
     parser.add_argument("--tolerance", type=int, default=DEFAULT_TOLERANCE_MINUTES,
                         help=f"Minutes after the bell still counted as the open "
                              f"(default {DEFAULT_TOLERANCE_MINUTES})")

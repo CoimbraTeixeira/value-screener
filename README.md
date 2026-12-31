@@ -40,11 +40,11 @@ number that looks like the others and is pure noise.
 
 | Anchor | Method | Blind spot |
 |---|---|---|
-| `dcf` | Two-stage discounted free cash flow + net cash, adjusted for share issuance/buybacks. | Very sensitive to the discount rate. Abstains for banks, which have no meaningful FCF. |
+| `dcf` | Two-stage discounted free cash flow + net cash, adjusted for share issuance/buybacks. | Very sensitive to the discount rate. Abstains for the Financial Services and Real Estate sectors, where FCF is not meaningful. |
 | `hist_pe` | Current EPS × the median multiple *this stock* has traded at. | Anchors to the past. Capped at 30x so a bubble year is not treated as normal. |
 | `fwd_pe` | Next year's consensus EPS at that same multiple, discounted back a year. | A forecast. Abstains below 3 analysts. |
 | `graham` | `sqrt(22.5 × EPS × book value)` | Hostile to asset-light businesses. Often the low outlier for software. |
-| `dividend` | Gordon growth, with dividend growth from ROE × retention. | Abstains below a 1.5% yield. |
+| `dividend` | Gordon growth on the annual dividend, growth from ROE × retention. The rate is read off the payment history: latest payment × 4 or 12 for quarterly/monthly payers, last year's sum for semiannual/annual ones (interim and final differ). | Abstains below a 1.5% yield, or when the next payment is overdue (suspended). |
 
 `fwd_pe` is the only anchor that can see a recovery coming — every other model reads
 the past, so a company emerging from a bad year is permanently condemned by trailing
@@ -97,7 +97,8 @@ lag, so admitting them would launder consensus into an estimate whose entire pur
 to disagree with consensus. They are printed beside the result as a contrast and never
 enter it.
 
-Insider *selling* is only flagged above 0.5% of shares outstanding. Option exercises and
+Insider figures count open-market purchases and sales over six months; grants, gifts and
+option exercises are ignored. *Selling* is only flagged above 0.5% of shares outstanding. Option exercises and
 scheduled 10b5-1 plans make routine selling near-universal — flagged naively it fires on
 almost every stock and tells you nothing.
 
@@ -189,8 +190,9 @@ sensitive to, so it is a flag rather than a buried constant.
 - **Trailing EPS is TTM**, so a one-off writedown flips a healthy company to `AVOID`.
   Gilead screens as unprofitable on a single impairment charge. Read the `--explain`
   output before believing a verdict.
-- **Banks and REITs** get no DCF — free cash flow is not meaningful when lending is an
-  investing outflow or the business is capital expenditure. The cash-flow and leverage
+- **Banks, insurers and REITs** (Yahoo's Financial Services and Real Estate sectors) get
+  no DCF — free cash flow is not meaningful when lending is an investing outflow,
+  premiums are float, or the business is capital expenditure. The cash-flow and leverage
   gates are suspended for those two sectors; the profitability gate still applies.
 - **Cyclicals** look cheapest at the top of their cycle, when trailing earnings peak.
   Falling estimates now veto a `BUY`, which catches the case where analysts have already
@@ -216,6 +218,9 @@ margin alone.
 ./value_screener.py --changes     # what moved since each ticker's last recorded run
 ./value_screener.py --trend EQT   # one ticker's timeline
 ```
+
+`--record`, `--changes` and `--index` also work with `--explain` and `--json`; with
+`--json` their report goes to stderr.
 
 ```
 SINCE LAST RUN
@@ -280,7 +285,7 @@ imported lazily; the valuation models never touch them.
 York market opens — only on days it actually opens.
 
 ```sh
-./market_open_monitor.py --dry-run                        # print, don't post
+./market_open_monitor.py --dry-run                        # print; no post, no history
 ./market_open_monitor.py --force                          # post now, ignoring guards
 ./market_open_monitor.py --now 2026-09-21T13:30:00+00:00 --dry-run   # simulate a bell
 ```
@@ -340,6 +345,11 @@ A failed gate outranks a low price: the gates fire on unprofitable and cash-burn
 businesses, and cheapness is not a reason to own one. Mild overvaluation stays `HOLD`
 because the estimate's own error bar is wider than a ten-percent gap.
 
+If a model abstains on every company (ten or more screened), the post opens with a
+warning: that means a field vanished from Yahoo's feed, not that no stock fits the model.
+If no ticker can be fetched at all, one failure alert is posted for the session and the
+reasons go to the log; later ticks in the window still retry.
+
 Crossings lead because a verdict list is identical most mornings and gets skimmed into
 invisibility; a change is the reason to open the notification.
 
@@ -354,7 +364,8 @@ New York's schedule, not Copenhagen's.
 ## Caching
 
 Three tiers, matching how fast each kind of data actually moves: quotes 1h, analyst
-estimates 24h, annual statements 7 days, all in `cache/`. One TTL for all three would
+estimates 20h (so a daily run always refreshes them), annual statements 7 days, all in
+`cache/`. Statements that come back incomplete are not cached. One TTL for all three would
 either serve stale prices or refetch five years of financials to learn a stock moved
 twelve cents. `--no-cache` bypasses all three.
 

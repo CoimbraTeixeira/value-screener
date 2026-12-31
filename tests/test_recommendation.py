@@ -74,13 +74,16 @@ class Mapping(unittest.TestCase):
         self.assertIn("do not apply", reason)
 
     def test_a_discount_blocked_from_buy_is_shown_as_watch(self):
-        """A cheap stock with a confidence blocker is a candidate, not a buy or a plain hold."""
-        trap = agreeing(forward=valuation.Forward(revisions_up=0, revisions_down=8))
+        """A cheap stock with a confidence blocker is a candidate, not a buy or a plain
+        hold, and the call has to name the blocker -- not an unrelated note."""
+        trap = agreeing(analyst_target=1.0,
+                        forward=valuation.Forward(revisions_up=0, revisions_down=8))
         result = assess(trap)
         self.assertEqual(result.verdict, valuation.WATCH)
         action, reason = recommendation(result)
         self.assertEqual(action, valuation.RECOMMEND_WATCH)
-        self.assertTrue(reason)
+        self.assertIn("estimates falling", reason)
+        self.assertNotIn("analyst target", reason)
 
 
     def test_every_verdict_maps_to_something(self):
@@ -183,6 +186,30 @@ class MessageShape(unittest.TestCase):
         message = self.build([assess(agreeing())])
         self.assertNotIn("HOLD (0)", message)
         self.assertNotIn("No call", message)
+
+
+class DeadAnchors(unittest.TestCase):
+    def results(self, count, dead=()):
+        anchors = [valuation.Anchor(n, None if n in dead else 10.0, "")
+                   for n in ("dcf", "hist_pe", "graham")]
+        return [valuation.Assessment(f"T{i}", f"T{i}", 9.0, "USD", valuation.FAIR, 10.0, 0.1,
+                                     anchors, [], []) for i in range(count)]
+
+    def message(self, results):
+        import market_open_monitor as monitor
+
+        return monitor.build_message(results, [], "2026-12-31", [])
+
+    def test_an_anchor_missing_everywhere_is_announced(self):
+        self.assertIn("no data for hist_pe on any stock",
+                      self.message(self.results(10, dead=("hist_pe",))))
+
+    def test_one_company_with_the_anchor_is_enough_to_stay_quiet(self):
+        results = self.results(9, dead=("hist_pe",)) + self.results(1)
+        self.assertNotIn("WARNING", self.message(results))
+
+    def test_a_short_list_does_not_warn(self):
+        self.assertNotIn("WARNING", self.message(self.results(9, dead=("hist_pe",))))
 
 
 if __name__ == "__main__":
