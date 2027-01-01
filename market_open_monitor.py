@@ -78,7 +78,9 @@ def screen(tickers: list[str]) -> tuple[list, list[str]]:
     results, failures = [], []
     for ticker in tickers:
         try:
-            results.append(assess(fetch(ticker)))
+            # Never a cached price: one stored by a manual run before the bell would be
+            # posted as the opening price.
+            results.append(assess(fetch(ticker, quote_ttl=0)))
         except Exception as exc:
             # One dead ticker must not cost the whole morning's message.
             failures.append(f"{ticker}: {exc}")
